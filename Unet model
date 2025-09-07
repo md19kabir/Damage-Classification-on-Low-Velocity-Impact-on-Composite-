@@ -1,0 +1,406 @@
+# =================== 100% REPRO + CONFIG ===================
+import os, random, warnings, time, math
+import numpy as np
+import torch
+
+# ---- Reproducibility ----
+SEED = 42
+os.environ["PYTHONHASHSEED"] = str(SEED)
+random.seed(SEED); np.random.seed(SEED)
+torch.manual_seed(SEED); torch.cuda.manual_seed_all(SEED)
+torch.backends.cudnn.deterministic = True
+torch.backends.cudnn.benchmark = False
+warnings.filterwarnings("ignore", category=FutureWarning, module="torch")
+
+# ---- Paths / Hyperparams ----
+NPY_XCT   = r"D:\DATASET\xct_resized.npy"
+NPY_MSK   = r"D:\DATASET\prediction_unet_refined.npy"
+CKPT_DIR  = r"D:\DATASET\checkpoints"          # <-- logs + checkpoints saved here
+VAL_FRAC  = 0.20
+PATCH     = 256
+STRIDE_RATIO = 0.75
+BATCH     = 1
+EPOCHS    = 15
+LR        = 3e-4
+
+# ---- Derived paths ----
+os.makedirs(CKPT_DIR, exist_ok=True)
+BEST       = os.path.join(CKPT_DIR, "best.pth")
+LAST       = os.path.join(CKPT_DIR, "last.pth")
+XLSX_PATH  = os.path.join(CKPT_DIR, "training_log.xlsx")
+CSV_PATH   = os.path.join(CKPT_DIR, "training_log.csv")
+SPLIT_PATH = os.path.join(CKPT_DIR, "split_indices.npz")
+
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+from torch import amp as torch_amp
+SCALER = torch_amp.GradScaler('cuda', enabled=(DEVICE.type=='cuda'))
+
+print(f"[CONFIG] BATCH={BATCH}, EPOCHS={EPOCHS}, LR={LR}, PATCH={PATCH}, STRIDE_RATIO={STRIDE_RATIO}, VAL_FRAC={VAL_FRAC}")
+print("[CONFIG] Checkpoints & logs ->", CKPT_DIR)
+
+# =================== IMPORTS ===================
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+import albumentations as A
+from albumentations.pytorch import ToTensorV2
+import matplotlib.pyplot as plt
+import pandas as pd
+from tqdm.auto import tqdm
+
+# =================== Preflight: write & Excel engine ===================
+try:
+    _t = os.path.join(CKPT_DIR, "~write_test.tmp")
+    with open(_t, "wb") as f: f.write(b"ok")
+    os.remove(_t)
+    print("✅ Write permission OK for CKPT_DIR")
+except Exception as e:
+    print("❌ Cannot write to CKPT_DIR:", e)
+
+try:
+    import openpyxl
+    print("openpyxl available:", openpyxl.__version__)
+    HAS_XL = True
+except Exception:
+    print("openpyxl NOT found -> will still write CSV reliably; XLSX attempted with fallback.")
+    HAS_XL = False
+
+def _safe_num(x, default=None):
+    try:
+        if x is None: return default
+        f = float(x)
+        if math.isnan(f) or math.isinf(f): return default
+        return f
+    except Exception:
+        return default
+
+def save_log_csv_and_xlsx(logs, xlsx_path=XLSX_PATH, csv_path=CSV_PATH):
+    """
+    Always writes CSV reliably. Tries XLSX with robust fallbacks:
+      - writes to *.tmp.xlsx then atomic replace
+      - if file is locked or engine error -> writes timestamped XLSX copy
+    """
+    df = pd.DataFrame(logs)
+
+    # 1) CSV (always)
+    df.to_csv(csv_path, index=False, encoding="utf-8")
+    print(f"💾 CSV  -> {csv_path} (size={os.path.getsize(csv_path) if os.path.exists(csv_path) else 'NA'})")
+
+    # 2) XLSX (best effort)
+    if not HAS_XL:
+        print("ℹ XLSX skipped (openpyxl not installed).")
+        return
+
+    try:
+        tmp = os.path.splitext(xlsx_path)[0] + ".tmp.xlsx"  # must end with .xlsx
+        df.to_excel(tmp, index=False, engine="openpyxl")
+        if os.path.exists(tmp) and os.path.getsize(tmp) > 0:
+            # Replace target atomically; if target locked, fall back to timestamped file
+            try:
+                if os.path.exists(xlsx_path):
+                    try: os.remove(xlsx_path)
+                    except: pass
+                os.replace(tmp, xlsx_path)
+                print(f"💾 XLSX -> {xlsx_path} (size={os.path.getsize(xlsx_path)})")
+            except Exception as rep_err:
+                # locked or permission issue -> write timestamped copy
+                ts = time.strftime("%Y%m%d_%H%M%S")
+                alt = os.path.splitext(xlsx_path)[0] + f"_{ts}.xlsx"
+                df.to_excel(alt, index=False, engine="openpyxl")
+                print(f"💾 XLSX alt -> {alt} (replace failed: {rep_err})")
+    except Exception as e:
+        # final fallback: just warn; CSV already written
+        print(f"⚠ XLSX write failed: {e} (CSV already saved)")
+
+# =================== DATA ===================
+def get_patch_coords(img_h, img_w, patch, stride_ratio=0.75):
+    stride = int(patch * stride_ratio)
+    coords = []
+    for top in range(0, img_h - patch + 1, stride):
+        for left in range(0, img_w - patch + 1, stride):
+            coords.append((top, left))
+    if (img_h - patch) % stride != 0:
+        for left in range(0, img_w - patch + 1, stride):
+            coords.append((img_h - patch, left))
+    if (img_w - patch) % stride != 0:
+        for top in range(0, img_h - patch + 1, stride):
+            coords.append((top, img_w - patch))
+    if (img_h - patch, img_w - patch) not in coords:
+        coords.append((img_h - patch, img_w - patch))
+    return coords
+
+class NPYDeterministicPatchDataset(Dataset):
+    def __init__(self, xct_path, msk_path, indices, patch=256, stride_ratio=0.75, aug=None):
+        self.X = np.load(xct_path, mmap_mode='r'); self.M = np.load(msk_path, mmap_mode='r')
+        self.aug = aug; self.patch = patch; self.stride_ratio = stride_ratio
+        self.h, self.w = self.X.shape[1:3]; self.indices = indices
+        self.samples = []
+        for img_idx in self.indices:
+            for (top, left) in get_patch_coords(self.h, self.w, self.patch, self.stride_ratio):
+                self.samples.append((img_idx, top, left))
+        print(f"[Dataset] {len(self.indices)} imgs -> {len(self.samples)} patches (patch={patch}, stride={stride_ratio})")
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, idx):
+        img_idx, top, left = self.samples[idx]
+        x = self.X[img_idx].astype(np.float32); y = self.M[img_idx].astype(np.int64)
+        p1, p99 = np.percentile(x, (1, 99))
+        x = np.clip((x - p1) / (p99 - p1 + 1e-6), 0, 1)
+        ph = pw = self.patch
+        xi = x[top:top+ph, left:left+pw][..., None].astype(np.float32)
+        yi = y[top:top+ph, left:left+pw].astype(np.int64)
+        if self.aug:
+            out = self.aug(image=xi, mask=yi)
+            xi = out["image"].float(); yi = out["mask"].long()
+            if yi.ndim == 3: yi = yi.squeeze(0)
+        else:
+            xi = torch.from_numpy(xi.transpose(2,0,1)); yi = torch.from_numpy(yi)
+        return xi, yi
+
+# ---- fixed split saved to disk ----
+if os.path.exists(SPLIT_PATH):
+    sp = np.load(SPLIT_PATH); tr_idx, va_idx = sp["tr_idx"], sp["va_idx"]
+else:
+    n_total = np.load(NPY_XCT, mmap_mode='r').shape[0]
+    all_idx = np.arange(n_total); np.random.shuffle(all_idx)
+    split = int(n_total * (1 - VAL_FRAC))
+    tr_idx, va_idx = all_idx[:split], all_idx[split:]
+    np.savez(SPLIT_PATH, tr_idx=tr_idx, va_idx=va_idx)
+
+train_aug = A.Compose([A.HorizontalFlip(p=0.5), A.VerticalFlip(p=0.2), A.RandomBrightnessContrast(p=0.3), ToTensorV2()])
+val_aug   = A.Compose([ToTensorV2()])
+
+train_ds = NPYDeterministicPatchDataset(NPY_XCT, NPY_MSK, tr_idx, patch=PATCH, stride_ratio=STRIDE_RATIO, aug=train_aug)
+val_ds   = NPYDeterministicPatchDataset(NPY_XCT, NPY_MSK, va_idx, patch=PATCH, stride_ratio=STRIDE_RATIO, aug=val_aug)
+
+# Deterministic shuffling
+gen = torch.Generator(); gen.manual_seed(SEED)
+train_loader = DataLoader(train_ds, batch_size=BATCH, shuffle=True,  num_workers=0, pin_memory=True, generator=gen)
+val_loader   = DataLoader(val_ds,   batch_size=BATCH, shuffle=False, num_workers=0, pin_memory=True)
+
+print("✔ Loaders ready:", len(train_loader), len(val_loader))
+
+# (Optional) quick preview
+img, msk = train_ds[0]
+plt.figure(figsize=(6,3))
+plt.subplot(1,2,1); plt.imshow(img[0].cpu(), cmap='gray'); plt.title(f"Patch {PATCH}"); plt.axis('off')
+plt.subplot(1,2,2); plt.imshow(msk.cpu(), cmap='tab20'); plt.title("Mask"); plt.axis('off')
+plt.tight_layout(); plt.show()
+
+# =================== MODEL / LOSS ===================
+class ConvBlock(nn.Module):
+    def __init__(self, i, o):
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.Conv2d(i, o, 3, 1, 1, bias=False), nn.BatchNorm2d(o), nn.ReLU(True),
+            nn.Conv2d(o, o, 3, 1, 1, bias=False), nn.BatchNorm2d(o), nn.ReLU(True)
+        )
+    def forward(self, x): return self.block(x)
+
+class Up(nn.Module):
+    def __init__(self, i, o):
+        super().__init__()
+        self.up = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+        self.adj = nn.Conv2d(i, o, 1, bias=False)
+    def forward(self, x): return self.adj(self.up(x))
+
+class UNet(nn.Module):
+    def __init__(self, in_ch=1, out_ch=4, base=32):
+        super().__init__()
+        f1,f2,f3,f4,f5 = base, base*2, base*4, base*8, base*16
+        self.e1 = ConvBlock(in_ch, f1); self.p1 = nn.MaxPool2d(2)
+        self.e2 = ConvBlock(f1, f2);    self.p2 = nn.MaxPool2d(2)
+        self.e3 = ConvBlock(f2, f3);    self.p3 = nn.MaxPool2d(2)
+        self.e4 = ConvBlock(f3, f4);    self.p4 = nn.MaxPool2d(2)
+        self.c  = ConvBlock(f4, f5)
+        self.u4 = Up(f5, f4); self.d4 = ConvBlock(f4+f4, f4)
+        self.u3 = Up(f4, f3); self.d3 = ConvBlock(f3+f3, f3)
+        self.u2 = Up(f3, f2); self.d2 = ConvBlock(f2+f2, f2)
+        self.u1 = Up(f2, f1); self.d1 = ConvBlock(f1+f1, f1)
+        self.out = nn.Conv2d(f1, out_ch, 1)
+    def forward(self, x):
+        e1 = self.e1(x)
+        e2 = self.e2(self.p1(e1))
+        e3 = self.e3(self.p2(e2))
+        e4 = self.e4(self.p3(e3))
+        c  = self.c(self.p4(e4))
+        d4 = self.d4(torch.cat([self.u4(c), e4], 1))
+        d3 = self.d3(torch.cat([self.u3(d4), e3], 1))
+        d2 = self.d2(torch.cat([self.u2(d3), e2], 1))
+        d1 = self.d1(torch.cat([self.u1(d2), e1], 1))
+        return self.out(d1)
+
+def _one_hot(lbl, C): return F.one_hot(lbl, C).permute(0,3,1,2).float()
+
+def soft_dice_loss(logits, targets, include_bg=False, ignore_empty=True, eps=1e-6):
+    C = logits.shape[1]; p = logits.softmax(1); t = _one_hot(targets, C)
+    inter = (p*t).sum((0,2,3)); ps = p.sum((0,2,3)); ts = t.sum((0,2,3))
+    dice_c = (2*inter + eps) / (ps + ts + eps)
+    mask = torch.ones(C, dtype=torch.bool, device=logits.device)
+    if not include_bg and C>0: mask[0] = False
+    if ignore_empty: mask &= (ts > 0)
+    mean = dice_c[mask].mean() if mask.any() else torch.tensor(1.0, device=logits.device)
+    return 1.0 - mean, dice_c
+
+def dice_iou(pred, tgt, ncls, skip_bg=True):
+    dices, ious = [], []; s = 1 if skip_bg else 0
+    for c in range(s, ncls):
+        p=(pred==c); t=(tgt==c); inter=(p & t).sum().item()
+        denom=p.sum().item()+t.sum().item()
+        if denom==0: continue
+        union=denom-inter
+        dices.append((2*inter)/(denom+1e-6))
+        ious.append(inter/(union+1e-6) if union>0 else 0.0)
+    return (float(np.mean(dices)) if dices else 0.0,
+            float(np.mean(ious)) if ious else 0.0)
+
+def compute_ce_weights_np(mask_npy, min_label, n_classes, chunk=25):
+    arr = np.load(mask_npy, mmap_mode='r'); counts = np.zeros(n_classes, np.float64)
+    for i in range(0, arr.shape[0], chunk):
+        c = (arr[i:i+chunk] - min_label).astype(np.int64)
+        counts += np.bincount(c.ravel(), minlength=n_classes).astype(np.float64)
+    freq = counts / max(1.0, counts.sum())
+    w = 1.0 / np.log(1.02 + np.maximum(freq, 1e-12))
+    w = w / (w.mean() + 1e-8)
+    return torch.tensor(w, dtype=torch.float32)
+
+MIN_LBL = int(np.load(NPY_MSK, mmap_mode='r').min())
+MAX_LBL = int(np.load(NPY_MSK, mmap_mode='r').max())
+NCLS = MAX_LBL - MIN_LBL + 1
+CEW = compute_ce_weights_np(NPY_MSK, MIN_LBL, NCLS).to(DEVICE)
+
+def hybrid_loss(logits, targets):
+    dl, _ = soft_dice_loss(logits, targets, include_bg=False, ignore_empty=True)
+    ce = F.cross_entropy(logits, targets, weight=CEW)
+    return 0.5*dl + 0.5*ce, dl.detach(), ce.detach()
+
+# =================== INIT / RESUME (RECONCILED BEST) ===================
+model = UNet(in_ch=1, out_ch=NCLS, base=32).to(DEVICE)
+opt   = torch.optim.AdamW(model.parameters(), lr=LR)
+scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode='max', factor=0.5, patience=5, min_lr=1e-6)
+
+start_epoch = 0
+best_dice   = -1.0
+best_epoch  = 0
+logs = []
+
+# Load checkpoints if they exist
+ckpt_last = torch.load(LAST, map_location=DEVICE) if os.path.exists(LAST) else None
+ckpt_best = torch.load(BEST, map_location=DEVICE) if os.path.exists(BEST) else None
+
+if ckpt_last is not None:
+    model.load_state_dict(ckpt_last["model"])
+    opt.load_state_dict(ckpt_last["opt"])
+    start_epoch = ckpt_last.get("epoch", 0)
+
+# Pull stored numbers (may be None or missing)
+stored_last_best  = _safe_num((ckpt_last or {}).get("best_dice"), default=None)
+stored_last_epoch = int((ckpt_last or {}).get("best_epoch", (ckpt_last or {}).get("epoch", 0)))
+stored_best_best  = _safe_num((ckpt_best or {}).get("best_dice"), default=None)
+stored_best_epoch = int((ckpt_best or {}).get("best_epoch", (ckpt_best or {}).get("epoch", 0)))
+
+# Recompute Dice from current weights (if LAST exists)
+recomputed = None
+if ckpt_last is not None:
+    model.eval()
+    s = 0.0; n = 0
+    with torch.no_grad():
+        for imgs, msks in tqdm(val_loader, desc="Valid (resume)", leave=False):
+            imgs = imgs.to(DEVICE); msks = msks.to(DEVICE)
+            with torch_amp.autocast('cuda', enabled=(DEVICE.type=='cuda')):
+                preds = model(imgs).argmax(1)
+            d, _ = dice_iou(preds.cpu(), msks.cpu(), NCLS, True)
+            s += d; n += 1
+    recomputed = s / max(1, n)
+
+# Read best from CSV log if available
+csv_best = None; csv_best_epoch = None
+if os.path.exists(CSV_PATH):
+    try:
+        log_df = pd.read_csv(CSV_PATH)
+        if "val_dice" in log_df.columns:
+            idx = int(log_df["val_dice"].astype(float).idxmax())
+            csv_best = _safe_num(log_df.loc[idx, "val_dice"], default=None)
+            # prefer 'epoch' if present
+            csv_best_epoch = int(_safe_num(log_df.loc[idx, "epoch"], default=start_epoch))
+    except Exception as e:
+        print("⚠ Could not parse CSV for best dice:", e)
+
+# Decide the true best
+candidates = []
+if stored_last_best is not None: candidates.append(("last.pth", stored_last_best, stored_last_epoch))
+if stored_best_best is not None: candidates.append(("best.pth", stored_best_best, stored_best_epoch))
+if recomputed is not None:       candidates.append(("recomputed", recomputed, start_epoch))
+if csv_best is not None:         candidates.append(("csv", csv_best, csv_best_epoch if csv_best_epoch is not None else start_epoch))
+
+if candidates:
+    src, best_dice, best_epoch = max(candidates, key=lambda x: x[1])
+    print(f"[RESUME] epoch={start_epoch}. "
+          f"stored_last={stored_last_best} stored_best={stored_best_best} "
+          f"recomputed={recomputed} csv_best={csv_best} "
+          f"→ using best_dice={best_dice:.4f} (from {src}, epoch {best_epoch})")
+    # Rewrite LAST now with corrected best so next resume is clean
+    torch.save({"epoch": start_epoch, "model": model.state_dict(), "opt": opt.state_dict(),
+                "best_dice": best_dice, "best_epoch": best_epoch}, LAST)
+else:
+    print("[RESUME] No usable checkpoints; starting fresh.")
+    start_epoch = 0; best_dice = -1.0; best_epoch = 0
+
+# =================== TRAIN ===================
+for epoch in range(start_epoch + 1, EPOCHS + 1):
+    model.train(); tr_loss = tr_dice = tr_iou = 0.0; nb = 0
+    pbar = tqdm(train_loader, desc=f"Train {epoch}/{EPOCHS}", leave=False)
+    for imgs, msks in pbar:
+        imgs = imgs.to(DEVICE, non_blocking=True); msks = msks.to(DEVICE, non_blocking=True)
+        with torch_amp.autocast('cuda', enabled=(DEVICE.type=='cuda')):
+            logits = model(imgs); loss, _, _ = hybrid_loss(logits, msks)
+        opt.zero_grad(set_to_none=True); SCALER.scale(loss).backward(); SCALER.step(opt); SCALER.update()
+        preds = logits.argmax(1).detach()
+        d, i = dice_iou(preds.cpu(), msks.cpu(), NCLS, True)
+        tr_loss += float(loss.item()); tr_dice += d; tr_iou += i; nb += 1
+        pbar.set_postfix(loss=f"{loss.item():.4f}", dice=f"{d:.4f}", iou=f"{i:.4f}")
+    tr_loss /= max(1, nb); tr_dice /= max(1, nb); tr_iou /= max(1, nb)
+
+    model.eval(); vl_loss = vl_dice = vl_iou = 0.0; nbv = 0
+    with torch.no_grad():
+        for imgs, msks in tqdm(val_loader, desc="Valid", leave=False):
+            imgs = imgs.to(DEVICE, non_blocking=True); msks = msks.to(DEVICE, non_blocking=True)
+            with torch_amp.autocast('cuda', enabled=(DEVICE.type=='cuda')):
+                logits = model(imgs); l, _, _ = hybrid_loss(logits, msks)
+            preds = logits.argmax(1)
+            d, i = dice_iou(preds.cpu(), msks.cpu(), NCLS, True)
+            vl_loss += float(l.item()); vl_dice += d; vl_iou += i; nbv += 1
+    vl_loss /= max(1, nbv); vl_dice /= max(1, nbv); vl_iou /= max(1, nbv)
+    current_lr = opt.param_groups[0]['lr']
+
+    logs.append({"epoch": epoch, "lr": current_lr,
+                 "train_loss": tr_loss, "val_loss": vl_loss,
+                 "train_dice": tr_dice, "val_dice": vl_dice,
+                 "train_iou": tr_iou, "val_iou": vl_iou})
+
+    print(f"Epoch {epoch}: lr={current_lr:.6f} | "
+          f"train loss={tr_loss:.4f} dice={tr_dice:.4f} iou={tr_iou:.4f} | "
+          f"val loss={vl_loss:.4f} dice={vl_dice:.4f} iou={vl_iou:.4f}")
+
+    # === Correct save order ===
+    improved = vl_dice > best_dice
+    if improved:
+        best_dice = vl_dice; best_epoch = epoch
+        torch.save({"epoch": epoch, "model": model.state_dict(), "opt": opt.state_dict(),
+                    "best_dice": best_dice, "best_epoch": best_epoch}, BEST)
+        print(f"🌟 best updated: epoch={epoch}, dice={vl_dice:.4f}")
+
+    # Save LAST with up-to-date best
+    torch.save({"epoch": epoch, "model": model.state_dict(), "opt": opt.state_dict(),
+                "best_dice": best_dice, "best_epoch": best_epoch}, LAST)
+
+    # LR reduce after 5 epochs plateau on val_dice
+    scheduler.step(vl_dice)
+
+    # Snapshot logs each epoch (CSV+XLSX)
+    save_log_csv_and_xlsx(logs)
+
+print(f"Done. BEST val_dice={best_dice:.4f} (epoch {best_epoch})")
+
+# =================== FINAL SAVE & VERIFY ===================
+save_log_csv_and_xlsx(logs)
+print("Logs at:", CSV_PATH, "and", XLSX_PATH)
